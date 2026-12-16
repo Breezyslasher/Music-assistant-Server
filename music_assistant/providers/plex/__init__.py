@@ -101,6 +101,7 @@ from music_assistant.providers.plex.constants import (
     CONF_PLEX_FAVORITE_THRESHOLD,
     CONF_PLEX_LIKE_RATING,
     CONF_PLEX_UNLIKE_RATING,
+    CONF_SERVER_ID,
     CONF_STREAM_QUALITY,
     CONF_SYNC_ON_LIBRARY_CHANGE,
     ERR_ARTIST_INVALID_ID,
@@ -135,6 +136,7 @@ from music_assistant.providers.plex.helpers import (
     SUPPORTED_FEATURES,
     PlexServerAccessError,
     configure_plex_identity,
+    connect_account_server,
     extract_library_name,
     get_explicit,
     get_favorite_from_rating,
@@ -364,15 +366,26 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         logging.getLogger("plexapi").setLevel(self.logger.level + 10)
 
         library_name = extract_library_name(str(self.get_setup_value(CONF_LIBRARY_ID)))
-        # an http local server has nothing to verify
+        token = str(self.get_setup_value(CONF_AUTH_TOKEN))
+        server_id = str(self.get_setup_value(CONF_SERVER_ID) or "")
+        if server_id and token == AUTH_TOKEN_UNAUTH:
+            # a server from the account's list needs the account
+            server_id = ""
+        # plex.tv's connections are plex.direct addresses with valid certificates, and an
+        # http local server has nothing to verify
         self._verify_ssl = (
             bool(self.get_setup_value(CONF_LOCAL_SERVER_VERIFY_CERT))
-            if self.get_setup_value(CONF_LOCAL_SERVER_SSL)
+            if self.get_setup_value(CONF_LOCAL_SERVER_SSL) and not server_id
             else True
         )
 
         def connect() -> PlexServer:
             try:
+                if server_id:
+                    # local, remote or Plex Relay, whichever of plex.tv's connections answers
+                    return connect_account_server(
+                        token, server_id, myplex_account=self._myplex_account
+                    )
                 session = requests.Session()
                 session.verify = (
                     bool(self.get_setup_value(CONF_LOCAL_SERVER_VERIFY_CERT))
@@ -382,7 +395,6 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
                 local_server_protocol = (
                     "https" if self.get_setup_value(CONF_LOCAL_SERVER_SSL) else "http"
                 )
-                token = self.get_setup_value(CONF_AUTH_TOKEN)
                 plex_url = (
                     f"{local_server_protocol}://{self.get_setup_value(CONF_LOCAL_SERVER_IP)}"
                     f":{self.get_setup_value(CONF_LOCAL_SERVER_PORT)}"
@@ -401,7 +413,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
                         # the account token only authenticates against servers this account
                         # owns; a server shared via Plex Home needs its own access token
                         server_token = resolve_server_auth_token(
-                            str(token),
+                            token,
                             plex_url,
                             session,
                             myplex_account=self._myplex_account,
@@ -411,9 +423,6 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
                             server_token,
                             session=session,
                         )
-                # I don't think PlexAPI intends for this to be accessible, but we need it.
-                self._baseurl = plex_server._baseurl
-
             except PlexServerAccessError as err:
                 raise LoginFailed(ERR_SERVER_ACCESS_DENIED.format(reason=err)) from err
             except plexapi.exceptions.BadRequest as err:
@@ -424,11 +433,11 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
                 raise LoginFailed from err
             return plex_server
 
-        self._myplex_account = await self.get_myplex_account_and_refresh_token(
-            str(self.get_setup_value(CONF_AUTH_TOKEN))
-        )
+        self._myplex_account = await self.get_myplex_account_and_refresh_token(token)
         try:
             self._plex_server = await self._run_async(connect)
+            # I don't think PlexAPI intends for this to be accessible, but we need it.
+            self._baseurl = self._plex_server._baseurl
             self._plex_library = await self._run_async(
                 self._plex_server.library.section, library_name
             )
@@ -1419,7 +1428,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
                 async with self.mass.http_session.ws_connect(
                     url,
                     headers=self._plex_server._headers(),
-                    ssl=bool(self.get_setup_value(CONF_LOCAL_SERVER_VERIFY_CERT)),
+                    ssl=self._verify_ssl,
                     heartbeat=30,
                 ) as socket:
                     async for message in socket:
