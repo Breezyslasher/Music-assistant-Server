@@ -49,6 +49,8 @@ SERVER_CHOICE_MANUAL = "manual"
 
 # seconds to wait for each of a server's plex.tv connections (local, remote, relay)
 SERVER_CONNECT_TIMEOUT = 10
+# seconds to keep waiting for a more preferred connection once one has answered
+SERVER_PREFERRED_CONNECTION_GRACE = 2
 
 # item_id prefix used for Plex collections imported as playlists
 COLLECTION_ID_PREFIX = "collection:"

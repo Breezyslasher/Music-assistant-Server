@@ -8,7 +8,9 @@ import json
 import logging
 import platform
 import re
+import time
 import uuid
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -16,7 +18,7 @@ import plexapi
 import requests
 from music_assistant_models.enums import ImageType, MediaType, ProviderFeature
 from music_assistant_models.media_items import MediaItemImage, UniqueList
-from plexapi.exceptions import NotFound, PlexApiException
+from plexapi.exceptions import PlexApiException
 from plexapi.gdm import GDM
 from plexapi.library import LibrarySection as PlexLibrarySection
 from plexapi.library import MusicSection as PlexMusicSection
@@ -28,6 +30,7 @@ from music_assistant.providers.plex.constants import (
     AUTH_TOKEN_UNAUTH,
     ERR_SERVER_UNREACHABLE,
     SERVER_CONNECT_TIMEOUT,
+    SERVER_PREFERRED_CONNECTION_GRACE,
 )
 
 if TYPE_CHECKING:
@@ -311,7 +314,10 @@ def list_account_servers(
 
 
 def connect_account_server(
-    auth_token: str, server_id: str, myplex_account: MyPlexAccount | None = None
+    auth_token: str,
+    server_id: str,
+    myplex_account: MyPlexAccount | None = None,
+    logger: logging.Logger = LOGGER,
 ) -> PlexServer:
     """
     Connect to a server of the account through the connections plex.tv lists for it.
@@ -326,6 +332,7 @@ def connect_account_server(
     :param auth_token: The account-level MyPlex token.
     :param server_id: The server's machine identifier.
     :param myplex_account: An already-authenticated MyPlexAccount to reuse, if available.
+    :param logger: The logger for which connection answered, e.g. the provider's.
     :raises PlexServerAccessError: The account has no access to this server.
     :raises requests.ConnectionError: None of the server's connections answered.
     """
@@ -341,16 +348,69 @@ def connect_account_server(
         raise PlexServerAccessError("This Plex account has no access to this Plex server")
     if not resource.accessToken:
         raise PlexServerAccessError("plex.tv returned no access token for this Plex server")
-    try:
-        plex_server = cast("PlexServer", resource.connect(timeout=SERVER_CONNECT_TIMEOUT))
-    except NotFound as err:
-        raise requests.exceptions.ConnectionError(ERR_SERVER_UNREACHABLE) from err
-    LOGGER.debug(
+    plex_server = _connect_first_preferred(resource, logger)
+    logger.debug(
         "Connected to Plex server %s through %s",
         resource.name,
         "Plex Relay" if _is_relay_url(resource, plex_server._baseurl) else "a direct connection",
     )
     return plex_server
+
+
+def _connect_first_preferred(resource: MyPlexResource, logger: logging.Logger) -> PlexServer:
+    """
+    Connect to all of a server's connections at once and return the most preferred that answers.
+
+    Connections are preferred local, then remote, then relay (plexapi's order). Once one has
+    answered, a more preferred one still has SERVER_PREFERRED_CONNECTION_GRACE seconds, so
+    addresses that never answer (another network's LAN and Docker addresses) do not hold
+    the connection up for the whole timeout.
+
+    :param resource: The plex.tv resource of the server.
+    :param logger: The logger for connections that did not answer.
+    :raises requests.ConnectionError: None of the connections answered.
+    """
+    urls: list[str] = list(dict.fromkeys(resource.preferred_connections()))
+    if not urls:
+        raise requests.exceptions.ConnectionError(ERR_SERVER_UNREACHABLE)
+    session = resource._server._session
+    executor = ThreadPoolExecutor(max_workers=len(urls), thread_name_prefix="plex_connect")
+    futures = {
+        executor.submit(
+            PlexServer, url, resource.accessToken, session=session, timeout=SERVER_CONNECT_TIMEOUT
+        ): index
+        for index, url in enumerate(urls)
+    }
+    servers: dict[int, PlexServer] = {}
+    pending = set(futures)
+    deadline: float | None = None
+    try:
+        while pending:
+            timeout = None if deadline is None else max(deadline - time.monotonic(), 0)
+            done, pending = wait(pending, timeout=timeout, return_when=FIRST_COMPLETED)
+            if not done:
+                break  # the grace for a more preferred connection is over
+            for future in done:
+                index = futures[future]
+                if (err := future.exception()) is not None:
+                    logger.debug(
+                        "Plex connection %s did not answer (%s)", urls[index], type(err).__name__
+                    )
+                    continue
+                servers[index] = cast("PlexServer", future.result())
+            if not servers:
+                continue
+            best = min(servers)
+            if all(futures[future] > best for future in pending):
+                break  # nothing more preferred is still trying
+            if deadline is None:
+                deadline = time.monotonic() + SERVER_PREFERRED_CONNECTION_GRACE
+    finally:
+        # connections still trying end on their own timeout
+        executor.shutdown(wait=False, cancel_futures=True)
+    if not servers:
+        raise requests.exceptions.ConnectionError(ERR_SERVER_UNREACHABLE)
+    return servers[min(servers)]
 
 
 def _account_server_resources(

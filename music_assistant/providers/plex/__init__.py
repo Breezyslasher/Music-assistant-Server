@@ -384,7 +384,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
                 if server_id:
                     # local, remote or Plex Relay, whichever of plex.tv's connections answers
                     return connect_account_server(
-                        token, server_id, myplex_account=self._myplex_account
+                        token, server_id, myplex_account=self._myplex_account, logger=self.logger
                     )
                 session = requests.Session()
                 session.verify = (

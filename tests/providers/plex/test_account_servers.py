@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -9,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import requests
 from music_assistant_models.errors import LoginFailed, SetupFailedError
-from plexapi.exceptions import BadRequest, NotFound
+from plexapi.exceptions import BadRequest
 
 from music_assistant.providers.plex import PlexProvider
 from music_assistant.providers.plex.constants import (
@@ -21,7 +22,6 @@ from music_assistant.providers.plex.constants import (
     CONF_LOCAL_SERVER_VERIFY_CERT,
     CONF_SERVER_ID,
     SERVER_CHOICE_MANUAL,
-    SERVER_CONNECT_TIMEOUT,
 )
 from music_assistant.providers.plex.helpers import (
     CONF_LIBRARY_TYPE,
@@ -104,25 +104,62 @@ def test_list_account_servers_plex_tv_error_is_access_error() -> None:
         list_account_servers(ACCOUNT_TOKEN, myplex_account=_account(BadRequest("(401)")))
 
 
-def test_connect_account_server_tries_plex_tv_connections() -> None:
-    """The chosen server is reached through its plex.tv connections, relay included."""
+LOCAL_URL = "https://192-168-1-2.abc.plex.direct:32400"
+DOCKER_URL = "http://172.17.0.1:32400"
+
+
+def _fake_plex_server(answers: dict[str, float | None]) -> Any:
+    """Return a PlexServer stand-in: answers[url] is its delay, None for no answer."""
+
+    def connect(url: str, token: str, **_kwargs: Any) -> Any:
+        delay = answers[url]
+        if delay is None:
+            raise requests.exceptions.ConnectTimeout(f"{url} timed out")
+        time.sleep(delay)
+        return SimpleNamespace(_baseurl=url, token=token)
+
+    return connect
+
+
+def _connect_with(urls: list[str], answers: dict[str, float | None]) -> Any:
     resource = _resource()
-    resource.connect.return_value = MagicMock(_baseurl=RELAY_URL)
-    other = _resource("other-server")
-    server = connect_account_server(
-        ACCOUNT_TOKEN, SERVER_ID, myplex_account=_account([other, resource])
+    resource.preferred_connections.return_value = urls
+    resource.connections = [_connection(LOCAL_URL, relay=False), _connection(RELAY_URL, relay=True)]
+    with patch(
+        "music_assistant.providers.plex.helpers.PlexServer", side_effect=_fake_plex_server(answers)
+    ):
+        return connect_account_server(ACCOUNT_TOKEN, SERVER_ID, myplex_account=_account([resource]))
+
+
+def test_connect_account_server_reaches_server_through_relay() -> None:
+    """A server that answers only through Plex Relay is reached there, with its own token."""
+    server = _connect_with(
+        [LOCAL_URL, DOCKER_URL, RELAY_URL],
+        {LOCAL_URL: None, DOCKER_URL: None, RELAY_URL: 0},
     )
     assert server._baseurl == RELAY_URL
-    resource.connect.assert_called_once_with(timeout=SERVER_CONNECT_TIMEOUT)
-    other.connect.assert_not_called()
+    assert server.token == SERVER_TOKEN
+
+
+def test_connect_account_server_prefers_local_connection() -> None:
+    """When both answer, the local connection is preferred over the relay."""
+    server = _connect_with([LOCAL_URL, RELAY_URL], {LOCAL_URL: 0.2, RELAY_URL: 0})
+    assert server._baseurl == LOCAL_URL
+
+
+def test_connect_account_server_does_not_wait_for_silent_addresses() -> None:
+    """Once a connection answered, a silent preferred one only gets the grace period."""
+    started = time.monotonic()
+    with patch("music_assistant.providers.plex.helpers.SERVER_PREFERRED_CONNECTION_GRACE", 0.2):
+        server = _connect_with([DOCKER_URL, RELAY_URL], {DOCKER_URL: 3, RELAY_URL: 0})
+    assert server._baseurl == RELAY_URL
+    assert time.monotonic() - started < 2
 
 
 def test_connect_account_server_no_connection_answers() -> None:
     """When no connection answers, the server is unreachable."""
-    resource = _resource()
-    resource.connect.side_effect = NotFound("Unable to connect to resource: Server")
     with pytest.raises(requests.exceptions.ConnectionError):
-        connect_account_server(ACCOUNT_TOKEN, SERVER_ID, myplex_account=_account([resource]))
+        _connect_with([LOCAL_URL, RELAY_URL], {LOCAL_URL: None, RELAY_URL: None})
 
 
 @pytest.mark.parametrize(
